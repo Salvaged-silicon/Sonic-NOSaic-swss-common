@@ -23,7 +23,7 @@ from swsscommon import swsscommon as swss
 
 
 @pytest.fixture
-def protected():
+def protected(request):
     if os.environ.get("SWSS_AUTH_TEST_CONTAINER") != "1":
         pytest.skip("requires an explicitly selected disposable container")
     assert os.geteuid() == 0 and Path("/.dockerenv").exists()
@@ -40,8 +40,12 @@ def protected():
         "+unsubscribe +punsubscribe\n"
         "user test-writer on >test-only-password ~* &* +@all\n"
     )
-    process = subprocess.Popen(["redis-server", str(config)], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.STDOUT)
+    server_uid = getattr(request, "param", 0)
+    command = ["redis-server", str(config)]
+    if server_uid:
+        os.chown(work, server_uid, server_uid)
+        command = ["setpriv", f"--reuid={server_uid}", f"--regid={server_uid}", "--clear-groups"] + command
+    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     try:
         reader = redis.Redis(unix_socket_path=sock)
         for _ in range(100):
@@ -61,7 +65,7 @@ def protected():
         secret.chmod(0o600)
         policy = policy_dir / "local.json"
         policy.write_text(json.dumps({"username": "test-writer", "unix_socket": sock,
-                                      "tcp_host": "127.0.0.1", "tcp_port": 0}))
+                                      "tcp_host": "127.0.0.1", "tcp_port": 0, "server_uid": server_uid}))
         metadata = work / "database_config.json"
         metadata.write_text(json.dumps({
             "INSTANCES": {"redis": {"hostname": "127.0.0.1", "port": 0,
@@ -71,7 +75,8 @@ def protected():
         swss.SonicDBConfig.reset()
         swss.SonicDBConfig.initialize(str(metadata))
         yield {"writer": writer, "reader": reader, "secret": secret, "policy": policy,
-               "metadata": metadata, "socket": sock, "work": work}
+               "metadata": metadata, "socket": sock, "work": work,
+               "process": process, "command": command, "server_uid": server_uid}
     finally:
         gc.collect()
         process.terminate()
@@ -141,7 +146,7 @@ def test_missing_and_unmatched_policy_keep_default_account(protected):
         connect(True).set("missing-policy", "denied")
     protected["policy"].write_text(json.dumps({"username": "test-writer",
         "unix_socket": str(protected["work"] / "another.sock"),
-        "tcp_host": "127.0.0.1", "tcp_port": 0}))
+        "tcp_host": "127.0.0.1", "tcp_port": 0, "server_uid": protected["server_uid"]}))
     with pytest.raises(RuntimeError, match="NOPERM"):
         connect(True).set("unmatched-policy", "denied")
 
@@ -165,6 +170,93 @@ else:
     subprocess.run(["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups",
                     sys.executable, "-c", program, str(protected["metadata"])],
                    check=True, timeout=5)
+
+
+@pytest.fixture
+def protected_config_db(protected):
+    metadata = protected["metadata"]
+    config = json.loads(metadata.read_text())
+    config["DATABASES"] = {"CONFIG_DB": {"id": 4, "separator": "|", "instance": "redis"}}
+    metadata.write_text(json.dumps(config))
+    swss.SonicDBConfig.reset()
+    swss.SonicDBConfig.initialize(str(metadata))
+    return protected
+
+
+# The root reader run also records coverage when UID 1000 cannot write build artifacts.
+@pytest.mark.parametrize("uid, authenticate", [(0, False), (1000, False), (1000, True)])
+def test_logger_registration_with_read_only_redis(protected_config_db, uid, authenticate):
+    program = """
+import os
+import sys
+from swsscommon import swsscommon as s
+
+assert os.geteuid() == int(sys.argv[2])
+s.SonicDBConfig.initialize(sys.argv[1])
+for component in ("logger-reader-one", "logger-reader-two"):
+    s.Logger.swssOutputNotify(component, "STDERR")
+    s.Logger.linkToDbNative(component, "INFO", sys.argv[3] == "True")
+    assert s.Logger.getMinPrio() == s.Logger.SWSS_INFO
+"""
+    command = []
+    if uid:
+        command = ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups"]
+    result = subprocess.run(
+        [*command, sys.executable, "-c", program, str(protected_config_db["metadata"]),
+         str(uid), str(authenticate)],
+        check=True, text=True, capture_output=True, timeout=5,
+    )
+    assert result.stderr.count("Redis denied permission to save logger defaults") == 1
+    reader = swss.DBConnector("CONFIG_DB", 500, False)
+    assert not reader.exists("LOGGER|logger-reader-one")
+    assert not reader.exists("LOGGER|logger-reader-two")
+
+
+@pytest.fixture
+def swssloglevel(protected_config_db):
+    target = Path("/var/run/redis/sonic-db/database_config.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = target.with_name("database_config.json.loglevel-test-backup")
+    assert not backup.exists() and not backup.is_symlink()
+    had_original = target.exists() or target.is_symlink()
+    if had_original:
+        target.rename(backup)
+    try:
+        shutil.copyfile(protected_config_db["metadata"], target)
+        binary = Path(__file__).resolve().parents[1] / "common/swssloglevel"
+        yield lambda *args: subprocess.run(
+            [str(binary), *args], text=True, capture_output=True, timeout=5,
+        )
+    finally:
+        target.unlink(missing_ok=True)
+        if had_original:
+            backup.rename(target)
+
+
+def test_swssloglevel_with_bad_writer_secret(protected_config_db, swssloglevel):
+    writer = swss.DBConnector("CONFIG_DB", 500, False, "", True)
+    writer.hset("LOGGER|loglevel-test", "LOGLEVEL", "INFO")
+    protected_config_db["secret"].write_text("incorrect-test-password")
+
+    for args, message in (
+        ([], "Invalid loglevel value"),
+        (["-c", "loglevel-test", "-l", "invalid"], "Invalid loglevel value"),
+        (["-s", "-c", "SWITCH", "-l", "invalid"], "Invalid SAI loglevel value"),
+        (["-a", "-c", "loglevel-test", "-l", "DEBUG"], "Invalid options provided with -a"),
+        (["-p", "-d"], "-p option does not accept other options"),
+    ):
+        result = swssloglevel(*args)
+        assert result.returncode == 1
+        assert message in result.stdout and "Usage:" in result.stdout
+        assert not result.stderr
+
+    result = swssloglevel("-c", "loglevel-test", "-l", "DEBUG")
+    assert result.returncode == 1
+    assert "Redis writer authentication failed" in result.stderr
+
+    result = swssloglevel("-p")
+    assert result.returncode == 0
+    assert result.stdout.split() == ["loglevel-test", "INFO"]
 
 
 def test_notification_connections_reauthenticate(protected):
@@ -270,3 +362,73 @@ def test_unsafe_authentication_inputs_are_rejected(protected, fault):
     with pytest.raises(RuntimeError):
         swss.DBConnector("STATE_DB", 500, False, "", True)
     assert swss.DBConnector("STATE_DB", 500, False).getDbId() == 6
+
+
+@pytest.mark.parametrize("uid", [None, -1, True, "0", 0.5, 4294967295, 4294967296])
+def test_invalid_server_identity_is_rejected(protected, uid):
+    policy = json.loads(protected["policy"].read_text())
+    policy["server_uid"] = uid
+    protected["policy"].write_text(json.dumps(policy))
+    with pytest.raises(RuntimeError, match="authentication policy"):
+        connect(True)
+    assert connect(False).getDbId() == 6
+
+
+def test_missing_server_identity_is_rejected(protected):
+    policy = json.loads(protected["policy"].read_text())
+    del policy["server_uid"]
+    protected["policy"].write_text(json.dumps(policy))
+    with pytest.raises(RuntimeError, match="authentication policy"):
+        connect(True)
+
+
+def test_server_identity_precedes_credential_access(protected):
+    policy = json.loads(protected["policy"].read_text())
+    policy["server_uid"] = 65534
+    protected["policy"].write_text(json.dumps(policy))
+    protected["secret"].unlink()
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(8):
+        with pytest.raises(RuntimeError, match="server identity"):
+            connect(True)
+    gc.collect()
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
+@pytest.mark.parametrize("protected", [400], indirect=True)
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_identity_mismatch_rejects_new_connections(protected, reconnect):
+    original = connect(True) if reconnect else None
+    policy = json.loads(protected["policy"].read_text())
+    policy["server_uid"] = 401
+    protected["policy"].write_text(json.dumps(policy))
+    before = protected["writer"].info("commandstats").get("cmdstat_auth", {}).get("calls", 0)
+    with pytest.raises(RuntimeError, match="server identity"):
+        original.newConnector(500) if reconnect else connect(True)
+    after = protected["writer"].info("commandstats").get("cmdstat_auth", {}).get("calls", 0)
+    assert after == before
+
+
+@pytest.mark.parametrize("protected", [400], indirect=True)
+def test_service_identity_is_retained_on_new_connections(protected):
+    original = connect(True)
+    original.set("service-identity", "before")
+    protected["process"].terminate()
+    protected["process"].wait(timeout=5)
+    process = subprocess.Popen(protected["command"], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.STDOUT)
+    try:
+        for _ in range(100):
+            try:
+                if protected["reader"].ping():
+                    break
+            except redis.ConnectionError:
+                time.sleep(0.02)
+        else:
+            pytest.fail("Redis service did not restart")
+        replacement = original.newConnector(500)
+        replacement.set("service-identity", "after")
+        assert protected["writer"].get("service-identity") == b"after"
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
